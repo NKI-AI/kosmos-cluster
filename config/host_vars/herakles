@@ -3,4 +3,10 @@
 # GRUB_CMDLINE_LINUX), the only node that did (snapshot 2026-10-05). Keeps
 # the firmware's PCI BAR layout, so the kernel's automatic resource
 # reallocation cannot leave a GPU (8x H100, NVSwitch) without its large BAR.
-kernel_cmdline_gpu: "pci=realloc=off"
+# GPUDirect Storage (roles/nvidia-gds, 2026-12-07): iommu=pt, and ACS redirect
+# off on the Broadcom PEX890xx switch ports (1000:c030), so DMA between a GPU
+# and the NVMe drive under the same switch stays in the switch instead of
+# going up to the root complex. Six of the eight GPUs share a switch with one
+# of the six NVMe drives of /processing (md RAID0).
+kernel_cmdline_gpu: "pci=realloc=off iommu=pt pci=disable_acs_redir=pci:1000:c030"
+gds_enabled: true

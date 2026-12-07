@@ -1,0 +1,11 @@
+---
+# kosmos: GPUDirect Storage kernel side (nvidia-fs, /etc/cufile.json). Acts
+# only on hosts with gds_enabled: true (config/host_vars). Runs on its own or
+# from slurm-cluster.yml, after the driver.
+- hosts: "{{ hostlist | default('slurm-node') }}"
+  become: true
+  tags:
+  - nvidia
+  - nvidia_gds
+  roles:
+  - nvidia-gds

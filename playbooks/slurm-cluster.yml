@@ -69,6 +69,11 @@
      cuda_playbook_install_driver: "{{ slurm_cluster_install_nvidia_driver }}"
   when: slurm_cluster_install_cuda|default(true)
 
+# kosmos: GPUDirect Storage kernel side, only on hosts with gds_enabled
+- name: Install NVIDIA GPUDirect Storage (kosmos)
+  import_playbook: nvidia-software/nvidia-gds.yml
+  when: slurm_cluster_install_gds|default(true)
+
 - name: Install software
   import_playbook: generic/software.yml
 

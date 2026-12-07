@@ -1,0 +1,123 @@
+---
+- name: skip hosts without GDS
+  meta: end_host
+  when: not (gds_enabled | bool)
+
+- name: check prerequisites
+  assert:
+    that: ansible_distribution == "Ubuntu"
+    fail_msg: "nvidia-gds supports Ubuntu only"
+    quiet: true
+
+# --- CUDA repository (for nvidia-fs only) -------------------------------------
+
+- name: check whether the CUDA apt repository is configured
+  command: grep -rlq developer.download.nvidia.com /etc/apt/sources.list /etc/apt/sources.list.d
+  register: gds_cuda_repo_check
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: check for an existing GDS apt pin
+  stat:
+    path: /etc/apt/preferences.d/cuda-repo-gds-only
+  register: gds_pin_file
+
+# Pin only if this role brings the repository in (now or on an earlier run).
+# If it was already there, something else may install from it: leave it alone.
+- name: restrict the CUDA repository to the nvidia-fs packages
+  copy:
+    dest: /etc/apt/preferences.d/cuda-repo-gds-only
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by Ansible (roles/nvidia-gds). The CUDA repository is only here
+      # for nvidia-fs; keep it from replacing the driver or anything else.
+      Package: *
+      Pin: origin developer.download.nvidia.com
+      Pin-Priority: 50
+
+      Package: nvidia-fs*
+      Pin: origin developer.download.nvidia.com
+      Pin-Priority: 500
+  when: gds_pin_file.stat.exists or gds_cuda_repo_check.rc != 0
+
+- name: install the CUDA repository keyring
+  apt:
+    deb: "{{ gds_cuda_keyring_url }}"
+  environment: "{{ proxy_env if proxy_env is defined else {} }}"
+  when: gds_cuda_repo_check.rc != 0
+
+# --- nvidia-fs ----------------------------------------------------------------
+
+- name: check the Secure Boot state
+  command: mokutil --sb-state
+  register: gds_secure_boot
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: warn about Secure Boot
+  debug:
+    msg: "Secure Boot is enabled: the nvidia-fs DKMS module must be signed with an enrolled MOK key, or it will not load."
+  when: "'enabled' in gds_secure_boot.stdout | default('')"
+
+- name: install nvidia-fs
+  apt:
+    name: "{{ gds_packages }}"
+    state: present
+    update_cache: yes
+  environment: "{{ proxy_env if proxy_env is defined else {} }}"
+
+- name: load nvidia-fs at boot
+  copy:
+    dest: /etc/modules-load.d/nvidia-fs.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by Ansible (roles/nvidia-gds)
+      nvidia-fs
+
+- name: load nvidia-fs now
+  modprobe:
+    name: nvidia-fs
+    state: present
+
+- name: write /etc/cufile.json
+  template:
+    src: cufile.json.j2
+    dest: /etc/cufile.json
+    owner: root
+    group: root
+    mode: "0644"
+
+# --- status -------------------------------------------------------------------
+
+- name: read the running kernel command line
+  slurp:
+    src: /proc/cmdline
+  register: gds_proc_cmdline
+
+# GDS needs the IOMMU off or in passthrough; kernel.yml sets it from
+# kernel_cmdline_gpu and reboots.
+- name: warn when the IOMMU still translates
+  debug:
+    msg: >-
+      {{ inventory_hostname }} runs without iommu=pt (or amd_iommu=off/intel_iommu=off):
+      add it to kernel_cmdline_gpu in config/host_vars and run generic/kernel.yml (reboots).
+  when: gds_proc_cmdline.content | b64decode is not search('(^|\s)(iommu=pt|amd_iommu=off|intel_iommu=off)(\s|$)')
+
+- name: check that nvidia-fs is active
+  stat:
+    path: /proc/driver/nvidia-fs/stats
+  register: gds_nvfs_stats
+  when: not ansible_check_mode
+
+- name: nvidia-fs is active
+  assert:
+    that: gds_nvfs_stats.stat.exists
+    fail_msg: "nvidia-fs is installed but /proc/driver/nvidia-fs/stats is missing: check dmesg and `dkms status`"
+    quiet: true
+  when: not ansible_check_mode

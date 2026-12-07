@@ -1,0 +1,10 @@
+{
+    // Managed by Ansible (roles/nvidia-gds). Users can point
+    // CUFILE_ENV_PATH_JSON at their own copy.
+    "logging": {
+        "level": "{{ gds_cufile_log_level }}"
+    },
+    "properties": {
+        "allow_compat_mode": {{ gds_cufile_allow_compat_mode | bool | to_json }}
+    }
+}

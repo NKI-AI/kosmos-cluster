@@ -1,0 +1,31 @@
+---
+# kosmos: NVIDIA GPUDirect Storage (GDS), kernel side only.
+#
+# Installs the nvidia-fs kernel module (DKMS) and a default /etc/cufile.json.
+# Deliberately no CUDA toolkit and no libcufile: users bring those through
+# conda/pip (libcufile, nvidia-cufile-cu12, or indirectly via KvikIO/PyTorch),
+# and libcufile talks to nvidia-fs through /dev/nvidia-fs*.
+#
+# Opt in per host in config/host_vars; the role does nothing elsewhere. GDS
+# only helps when the data is on NVMe owned by the kernel's nvme driver (plain
+# NVMe or md RAID0). Hardware RAID volumes (/dev/sdX) do not qualify.
+#
+# The kernel command line is not set here: put the IOMMU and ACS arguments in
+# kernel_cmdline_gpu (generic/kernel.yml writes grub and reboots).
+gds_enabled: false
+
+# CUDA apt repository that provides nvidia-fs-dkms. If the repository was not
+# configured on the host before, it is added with an apt pin so that only the
+# nvidia-fs packages come from it: the driver stays Ubuntu's.
+gds_cuda_repo_baseurl: "https://developer.download.nvidia.com/compute/cuda/repos/{{ ansible_distribution | lower }}{{ ansible_distribution_version | replace('.', '') }}/{{ ansible_architecture }}"
+gds_cuda_keyring_url: "{{ gds_cuda_repo_baseurl }}/cuda-keyring_1.1-1_all.deb"
+
+gds_packages:
+  - "linux-headers-{{ ansible_kernel }}"
+  - nvidia-fs-dkms
+
+# /etc/cufile.json. Compat mode stays allowed so jobs fall back to POSIX I/O
+# instead of failing; validate with CUFILE_ALLOW_COMPAT_MODE=false to make a
+# silent fallback visible.
+gds_cufile_allow_compat_mode: true
+gds_cufile_log_level: "ERROR"
