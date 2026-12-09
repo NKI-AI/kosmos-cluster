@@ -5,3 +5,10 @@
 # the host's own DMA. Kept as it was; remove the line to run with the kernel
 # default (translated).
 kernel_cmdline_extra: "iommu=pt"
+
+# The address of gaia the scratch nodes export /processing to
+# (playbooks/slurm-cluster/mount_scratch_disks.yml). An IP address, not a
+# name, so the export survives nfs-server restarting while DNS is down;
+# see the comment at the top of that playbook. The playbook checks it
+# against DNS on every run.
+scratch_export_address: 192.168.200.30

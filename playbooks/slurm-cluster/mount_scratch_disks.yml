@@ -1,10 +1,54 @@
 ---
+# kosmos: every scratch node exports its local /processing to the
+# mount-scratch hosts (gaia), which mount them under /mnt/processing/<node>.
+#
+# The exports name each client by IP address (scratch_export_address in
+# config/host_vars/<client>), not by hostname. exportfs resolves hostnames
+# when nfs-server starts; if DNS is down at that moment it skips the entry
+# ("exportfs: Failed to resolve gaia") and the server refuses every request
+# from that client. On the client this shows as "NFS: state manager: check
+# lease failed on NFSv4 server <node> with error 13", once per second, until
+# someone runs exportfs -ra on the node. Seen 2026-12-09: unattended-upgrades
+# upgraded libc6 and restarted nfs-server together with systemd-resolved on
+# eudoxus, euctemon, galileo and aristarchus.
 - name: Configure NFS Exports on Compute Nodes
   hosts: scratch-node
   become: yes  # If needed, become superuser
+  handlers:
+    - name: re-export
+      ansible.builtin.command: exportfs -ra
   tasks:
     - name: install nfs packages
       package: name=nfs-kernel-server
+
+    - name: every mount-scratch host has an IPv4 export address
+      ansible.builtin.assert:
+        that:
+          - hostvars[item].scratch_export_address is defined
+          - hostvars[item].scratch_export_address is match('^([0-9]{1,3}\.){3}[0-9]{1,3}$')
+        fail_msg: "Set scratch_export_address (an IPv4 address) for {{ item }} in config/host_vars/{{ item }}"
+        quiet: true
+      loop: "{{ groups['mount-scratch'] }}"
+
+    # DNS is only used here, at deploy time, to catch a wrong or stale
+    # scratch_export_address; nfs-server itself no longer needs it.
+    - name: look up each mount-scratch host in DNS
+      ansible.builtin.command: getent ahostsv4 {{ item }}
+      register: scratch_client_dns
+      changed_when: false
+      check_mode: false
+      loop: "{{ groups['mount-scratch'] }}"
+
+    - name: scratch_export_address matches DNS
+      ansible.builtin.assert:
+        that:
+          - hostvars[item.item].scratch_export_address in item.stdout.split()
+        fail_msg: "scratch_export_address for {{ item.item }} is {{ hostvars[item.item].scratch_export_address }}, but DNS on {{ inventory_hostname }} says: {{ item.stdout }}"
+        quiet: true
+      loop: "{{ scratch_client_dns.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
     - name: ensure /etc/exports exists
       copy:
         content: ""
@@ -13,14 +57,17 @@
         group: root
         owner: root
         mode: 0644
-    - name: Add export line to /etc/exports
-      lineinfile:
+
+    # The regexp also matches the old line that named the client by
+    # hostname (gaia or gaia.rhpc.nki.nl), so that line is replaced
+    # rather than kept next to the new one.
+    - name: export /processing to each mount-scratch host by IP address
+      ansible.builtin.lineinfile:
         path: /etc/exports
-        line: "/processing {{ item }}(rw,sync,no_subtree_check)"
-        state: present
+        regexp: '^/processing\s+({{ item | regex_escape }}(\.[^(\s]*)?|{{ hostvars[item].scratch_export_address | regex_escape }})\('
+        line: "/processing {{ hostvars[item].scratch_export_address }}(rw,sync,no_subtree_check)"
       loop: "{{ groups['mount-scratch'] }}"
-    - name: Export NFS share
-      ansible.builtin.command: exportfs -a
+      notify: re-export
 
 - name: Configure NFS Mounts 
   hosts: mount-scratch

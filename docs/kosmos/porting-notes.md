@@ -504,6 +504,7 @@ unreachable hosts; 13 minutes, 32k log lines. Log:
 | 51 | `roles/slurm/tasks/compute.yml` (both `/etc/pam.d/sshd` blocks) | the `pam_listfile` lines for `/etc/localusers` and `/etc/localgroups` come before `pam_slurm_adopt` | `pam_slurm_adopt` (`action_no_jobs=ignore`) first, admins after it | Part 1 of the fix in "Admin lockout through pam_slurm_adopt": `pam_slurm_adopt` calls `fatal()` inside sshd when it cannot read `slurm.conf`, so the admin lines were never reached and admins were locked out with everyone else (2026-10-05 `/sw` gone, 2026-10-07 invalid value). A `sufficient` success ends the account stack, so admins never run Slurm code at login. Users are unchanged (adopted with a job, refused without). Cost: an admin's ssh session is not adopted into the cgroup of their own job on that node. The `blockinfile` markers are unchanged, so a run replaces the block in place. Flip: put the `pam_slurm_adopt ... action_no_jobs=ignore` line first again | 2026-10-07 |
 | 52 | `config/inventory-file-servers` (new), `config/inventory` (storage comment), `playbooks/slurm-cluster/file-server-node-exporter.yml` (new), `roles/prometheus-node-exporter/{defaults/main.yml,templates/node-exporter.yml.j2}`, `config/group_vars/slurm-cluster.yml` (`node_exporter_extra_targets`) | the file servers rhea and kronos get Ubuntu's `prometheus-node-exporter` package (without recommends) from their own playbook and inventory file; Prometheus on atlas scrapes them through `node_exporter_extra_targets: [rhea, kronos]`, appended to the `slurm-node` targets in the endpoints file (same job and `module: node-exporter` label, so the `InstanceDown` alert covers them) | rhea and kronos commented out in the inventory; nothing monitors them | Wanted in Grafana (2026-10-29): node exporter only, no Slurm, no GPU. Kept out of `config/inventory` because every host there is in `all` and most `slurm-cluster.yml` plays default to `all` (chrony, `kernel.yml` with its reboot, driver, CUDA, docker, motd): one run without `--limit` would reach the NFS servers every node mounts `/home` and `/sw` from. The package instead of the docker container, so the file servers get no docker-ce and no docker iptables rules. Its version is the distribution's, not the nodes' v1.11.1; the `node_*` metric names are the same. Flip: `node_exporter_extra_targets: []`, rerun the node exporter playbook on atlas, `apt remove prometheus-node-exporter` on both | 2026-10-29 |
 | 53 | `roles/create-mounts/tasks/main.yml`, `roles/create-mounts/defaults/main.yml` (`create_mounts_retired`, `create_mounts_compat_links`) | kronos `groups/public` is no longer mounted; rhea `project-pool/projects` is mounted at `/mnt/rhea/projects`, next to `/mnt/rhea/data_{public,private}`. After `mount -a`, a real run (not check mode) lazily unmounts every path in `create_mounts_retired` (`/data/groups/public`, `/projects`) that is still mounted, removes its local directory with `rmdir` (a non-empty one fails the host and nothing is deleted), and creates the symlinks in `create_mounts_compat_links` (`/projects` -> `/mnt/rhea/projects`, temporary) | mounts `/data/groups/public` and rhea projects at `/projects` | Decided by the admins for the patch day of 2026-11-09. `mount -a` never unmounts, so without the cleanup tasks the old mounts would stay until the next reboot. Lazy unmount because `/projects` carries one NFSv4 submount per project dataset (rhea exports with crossmnt, see "Fact gathering fails on nodes with many NFS submounts") and a plain `umount` fails while any is held open; processes that hold a file there keep it until they close it. The symlink keeps user scripts, job scripts, symlinks and virtualenvs/conda envs that hold the old `/projects` path working while users move to the new path; the cleanup skips a path that is already a symlink, because `umount` would follow it to the new mount. The link is removed on the 2026-12-07 patch day (announced to users), see section 2. Flip: restore both fstab lines and directories, empty both lists, `rm /projects`, rerun `create_mounts.yml` | 2026-11-09 |
+| 54 | `playbooks/slurm-cluster/mount_scratch_disks.yml` (export play), `config/host_vars/gaia` (`scratch_export_address`) | every scratch node exports `/processing` to each `mount-scratch` host by IP address (`scratch_export_address` in that host's host_vars; gaia: `192.168.200.30`). The play fails unless every client has an IPv4 `scratch_export_address` that matches `getent ahostsv4 <client>` on the node (the lookup also runs under `--check`). The `lineinfile` regexp replaces the old hostname line (`gaia` or `gaia.rhpc.nki.nl`) in place; `exportfs -ra` runs as a handler, only when `/etc/exports` changed | exports `/processing gaia(...)` by hostname and runs `exportfs -a` on every run (always "changed") | Incident 2026-12-09 ("Scratch exports lost after unattended upgrades", section 2): `exportfs` resolves hostnames when nfs-server starts; with DNS down at that moment it skips the entry, the node then refuses every request from gaia (error 13 on gaia) and nothing re-reads the exports until `exportfs -ra` or a reboot. An IP needs no DNS at nfs-server start. DNS is only used at deploy time, to catch a wrong or stale address. If gaia ever changes address, update host_vars first: the play fails before it touches `/etc/exports`. Flip: line back to `/processing {{ item }}(rw,sync,no_subtree_check)`, drop the asserts and `scratch_export_address` | 2026-12-09 (`--check --diff` clean on all scratch nodes; real run: pending) |
 
 ### Master changes not carried over (superseded upstream)
 
@@ -902,6 +903,84 @@ Fix, two parts:
    the template (`roles/slurm/tasks/compute.yml`); a node a run did not
    reach keeps an old copy until the next run.
 
+### Scratch exports lost after unattended upgrades (incident 2026-12-09)
+
+What happened: from about 06:00 on 2026-12-09, gaia logged once per second
+
+```
+NFS: state manager: check lease failed on NFSv4 server <node> with error 13
+```
+
+for eudoxus, euctemon, galileo and aristarchus. Copies from gaia to
+`/mnt/processing/<node>` on those nodes hung or failed. herakles, alanturing
+and ptolemaeus showed the same message that morning but recovered by
+themselves. eudoxus and galileo had been broken in the same way before the
+2026-12-07 reboot.
+
+Why: every node runs Ubuntu's unattended-upgrades from
+`apt-daily-upgrade.timer`, daily between 06:00 and 07:00 (random delay).
+That morning it upgraded sssd, dbus and libc6. After libc6, nearly every
+service on the node was restarted at the same moment, among them
+`nfs-server`, `systemd-resolved` and `systemd-networkd`, but also `slurmd`,
+`munge`, `docker` and `nvidia-persistenced`. The restarts are most likely
+needrestart's (the pattern fits: after each library upgrade, the services
+that still use the old copy), but its own log lines were not found.
+`nfs-server` starts with `exportfs`, which resolves the hostnames in
+`/etc/exports`. DNS was down at that instant, so on eudoxus (06:12:31):
+
+```
+exportfs: Failed to resolve gaia
+```
+
+The export to gaia was skipped. The node then refuses every RPC from gaia's
+address, which the Linux client reports as `EACCES` (error 13); its state
+manager retries every second forever. Nothing re-reads `/etc/exports` until
+`exportfs -ra` or a reboot. `exportfs -v` on the four failing nodes showed no
+`/processing` export; the other five listed `gaia.rhpc.nki.nl(...)`.
+herakles, alanturing and ptolemaeus recovered because nfs-server restarted
+there once more later that morning, with DNS up.
+
+Checks that ruled things in and out:
+
+- A restart of `nfs-server` alone on hamilton, with gaia holding a file open
+  on its share and DNS up, broke nothing: a restart by itself is harmless.
+- A reboot never shows it: at boot nfs-server starts after the network.
+  It needs an nfs-server restart while DNS is down, mid-uptime.
+- Kerberos is not involved, although the logs suggest it. gaia's `rpc-gssd`
+  logs `No credentials found for connection to server <node>` at boot and
+  the nodes' `rpc-svcgssd` fails (`No key table entry found matching nfs/@`)
+  on every nfs-server start. That is the client trying Kerberos for the
+  NFSv4 lease and falling back to `sec=sys`, as it always has. All hosts
+  have a `host/` keytab (realm join); no node has an `nfs/` key, although
+  the KDC has stale `nfs/<node>` principals for all scratch nodes except
+  herakles. Harmless as long as nothing mounts with `sec=krb5*`.
+
+Recovery: `exportfs -ra` on the affected nodes. gaia's client gets in at its
+next retry; no remount. A copy that was running at the time may still fail
+with an I/O error (the node discarded gaia's open state) and need a restart.
+
+Fix and open points:
+
+1. **Exports by IP address (deviation 54).** No DNS needed when nfs-server
+   starts. `--check --diff` clean on 2026-12-09; real run pending. Apply with
+   `-l scratch-node`, so the mount play (`mount -a` on gaia) does not run.
+2. **Open: what unattended upgrades may restart on the compute nodes.**
+   With the exports fixed, a restart of `nfs-server` only pauses gaia's I/O
+   for the NFSv4 grace period (about 90 s). Still restarted under running
+   jobs: `slurmd`, `munge`, `docker`, `nvidia-persistenced` (it turned
+   persistence mode off on all GPUs of eudoxus for a moment) and the network
+   stack. Options: needrestart in list mode (`$nrconf{restart} = 'l';`,
+   services keep old libraries until the monthly reboot, including network-
+   facing ones like `sshd`), or keep automatic restarts and exclude the
+   job-critical services with `$nrconf{override_rc}{qr(^slurmd)} = 0;` and
+   so on in `/etc/needrestart/conf.d/`. Either way, an nrpe check on
+   `needrestart -p` shows pending restarts. Not decided.
+3. **Seen in the same logs, unrelated:** rsyslog rejects
+   `/etc/rsyslog.d/99-slurm.conf` (`input module name 'imfile' is unknown`,
+   `parameter 'Tag' not known`), so the Slurm log files are probably not
+   forwarded to atlas. sssd warns that its responders are both
+   socket-activated and listed in `services` in `sssd.conf`.
+
 ### Maintenance day 2026-10-05
 
 Superseded 2026-09-30: the maintenance is a clean reinstall on Ubuntu 24.04
@@ -968,8 +1047,9 @@ Kerberos realm (2026-10-07).
   `slurm-cluster` parent group and invokes only the mount role. Its unused
   minimal/custom fact gathering and debug dump are gone, as is the warning
   for the commented-out `outside` group.
-- `playbooks/slurm-cluster/mount_scratch_disks.yml` runs `exportfs -a` and
-  `mount -a` unconditionally on every run (always reports "changed").
+- `playbooks/slurm-cluster/mount_scratch_disks.yml` runs `mount -a`
+  unconditionally on every run (always reports "changed"). Its `exportfs`
+  runs only when `/etc/exports` changes since deviation 54 (2026-12-09).
 
 - **Potential follow-up, shared mounts:** move the ten kronos/rhea mount
   definitions and their common options into structured site variables in
@@ -988,8 +1068,9 @@ Kerberos realm (2026-10-07).
   `/mnt/{kronos,rhea}/*` entries (rhea projects is `/mnt/rhea/projects` since
   2026-11-09). Keep this separate from the Slurm upgrade.
 - **Potential follow-up, scratch mounts:** generate a managed exports block
-  from `mount-scratch` so removed clients disappear from `/etc/exports`, notify
-  `exportfs -ra` only when it changes, and manage one mount entry per
+    from `mount-scratch` so removed clients disappear from `/etc/exports`
+  (partly done in deviation 54: exports by IP, `exportfs -ra` only when the
+  file changes; a removed client's line still stays), and manage one mount entry per 
   `scratch-node` instead of running `mount -a`. Preserve `/processing` and
   Gaia's `/mnt/processing/<node>` layout. Validate both inventory groups and
   every generated host/path before changing either system file. This is a
